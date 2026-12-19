@@ -1,0 +1,161 @@
+'use strict'
+
+const http = require('http')
+const path = require('path')
+const SunRun = require('sunrun-node')
+
+const PORT = 8099
+const STATE_PATH = '/data/sunrun-state.json'
+const POLL_MS = Math.max(1, Math.min(24, Number(process.env.POLL_INTERVAL_HOURS || 12))) * 60 * 60 * 1000
+const HA_API = 'http://supervisor/core/api'
+const HA_TOKEN = process.env.SUPERVISOR_TOKEN
+
+let lastError = null
+let lastSuccess = null
+let inFlight = false
+
+function client() {
+  return new SunRun({ statePath: STATE_PATH, tzOffset: '-05:00' })
+}
+
+async function haState(entityId, state, attributes = {}) {
+  if (!HA_TOKEN) throw new Error('SUPERVISOR_TOKEN missing; Home Assistant API access is not enabled')
+  const response = await fetch(`${HA_API}/states/${entityId}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${HA_TOKEN}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ state: String(state), attributes }),
+  })
+  if (!response.ok) throw new Error(`Home Assistant state update failed: ${response.status}`)
+}
+
+async function publishSensor(entityId, value, attributes) {
+  if (value === null || value === undefined || Number.isNaN(value)) return
+  await haState(entityId, value, attributes)
+}
+
+const energyTotal = (name, label) => ({
+  friendly_name: label,
+  unit_of_measurement: 'kWh',
+  device_class: 'energy',
+  state_class: 'total',
+  icon: 'mdi:solar-power',
+})
+
+const energyIncreasing = (name, label) => ({
+  friendly_name: label,
+  unit_of_measurement: 'kWh',
+  device_class: 'energy',
+  state_class: 'total_increasing',
+  icon: 'mdi:solar-power',
+})
+
+async function publish() {
+  if (inFlight) return
+  inFlight = true
+  try {
+    const sunrun = client()
+    if (!sunrun.isAuthorized()) {
+      await haState('sensor.sunrun_bridge_status', 'authentication_required', {
+        friendly_name: 'Sunrun Bridge status', icon: 'mdi:account-key-outline',
+      })
+      return
+    }
+
+    const [production, energy] = await Promise.all([
+      sunrun.getProductionSummary(),
+      sunrun.getEnergySummary(),
+    ])
+    if (!production) throw new Error('Sunrun returned no production data')
+
+    await Promise.all([
+      publishSensor('sensor.sunrun_solar_energy_today', production.todayKwh, energyTotal('', 'Sunrun solar energy today')),
+      publishSensor('sensor.sunrun_solar_energy_yesterday', production.yesterdayKwh, energyTotal('', 'Sunrun solar energy yesterday')),
+      publishSensor('sensor.sunrun_solar_energy_last_30_days', production.last30Kwh, energyTotal('', 'Sunrun solar energy last 30 days')),
+      publishSensor('sensor.sunrun_solar_energy_total', production.allTimeKwh, energyIncreasing('', 'Sunrun solar energy total')),
+      haState('sensor.sunrun_last_updated', production.asOf || new Date().toISOString(), {
+        friendly_name: 'Sunrun data as of', device_class: 'timestamp', icon: 'mdi:clock-check-outline',
+      }),
+    ])
+
+    if (energy?.today) {
+      await Promise.all([
+        publishSensor('sensor.sunrun_grid_import_today', energy.today.gridImportKwh, energyTotal('', 'Sunrun grid import today')),
+        publishSensor('sensor.sunrun_grid_export_today', energy.today.gridExportKwh, energyTotal('', 'Sunrun grid export today')),
+        publishSensor('sensor.sunrun_self_consumption_today', energy.today.selfConsumptionKwh, energyTotal('', 'Sunrun self consumption today')),
+      ])
+    }
+
+    lastError = null
+    lastSuccess = new Date().toISOString()
+    await haState('sensor.sunrun_bridge_status', 'connected', {
+      friendly_name: 'Sunrun Bridge status', icon: 'mdi:check-circle-outline', last_success: lastSuccess,
+    })
+    console.log(`Sunrun data published; source timestamp ${production.asOf || 'unknown'}`)
+  } catch (error) {
+    lastError = error.message
+    console.error(`Sunrun update failed: ${lastError}`)
+    try {
+      await haState('sensor.sunrun_bridge_status', 'error', {
+        friendly_name: 'Sunrun Bridge status', icon: 'mdi:alert-circle-outline', last_error: lastError,
+      })
+    } catch (stateError) {
+      console.error(`Could not report bridge status: ${stateError.message}`)
+    }
+  } finally {
+    inFlight = false
+  }
+}
+
+function json(response, status, body) {
+  response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+  response.end(JSON.stringify(body))
+}
+
+function page(response) {
+  response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
+  response.end(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sunrun Bridge</title><style>body{font-family:system-ui,sans-serif;max-width:42rem;margin:2rem auto;padding:0 1rem;line-height:1.45}label,input,button{display:block;width:100%;box-sizing:border-box;margin:.55rem 0}input,button{padding:.65rem;font-size:1rem}button{cursor:pointer}.note{color:#555}.status{white-space:pre-wrap;padding:.75rem;background:#f4f4f4;border-radius:.4rem}</style></head><body><h1>Sunrun Bridge</h1><p class="note">This unofficial bridge imports delayed Sunrun cloud data. It does not provide live inverter power.</p><div id="status" class="status">Loading…</div><h2>One-time sign-in</h2><form id="request"><label>Sunrun phone number<input name="phone" type="tel" autocomplete="tel" placeholder="+13025551212" required></label><button>Send text code</button></form><form id="verify"><label>Text code<input name="code" inputmode="numeric" autocomplete="one-time-code" required></label><button>Verify and connect</button></form><script>const status=document.querySelector('#status');async function refresh(){const r=await fetch('api/status');status.textContent=JSON.stringify(await r.json(),null,2)}async function submit(e,url){e.preventDefault();const data=Object.fromEntries(new FormData(e.target));const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});const out=await r.json();if(!r.ok)alert(out.error||'Request failed');else alert(out.message);await refresh()}document.querySelector('#request').onsubmit=e=>submit(e,'api/auth/request');document.querySelector('#verify').onsubmit=e=>submit(e,'api/auth/verify');refresh()</script></body></html>`)
+}
+
+function readBody(request) {
+  return new Promise((resolve, reject) => {
+    let body = ''
+    request.on('data', chunk => { body += chunk; if (body.length > 4096) request.destroy() })
+    request.on('end', () => { try { resolve(JSON.parse(body || '{}')) } catch { reject(new Error('Invalid JSON')) } })
+    request.on('error', reject)
+  })
+}
+
+const server = http.createServer(async (request, response) => {
+  const method = request.method || 'GET'
+  const url = new URL(request.url || '/', 'http://localhost')
+  try {
+    if (method === 'GET' && (url.pathname === '/' || url.pathname === '')) return page(response)
+    if (method === 'GET' && url.pathname === '/api/status') {
+      const sunrun = client()
+      return json(response, 200, { authorized: sunrun.isAuthorized(), last_success: lastSuccess, last_error: lastError, poll_interval_hours: POLL_MS / 3600000 })
+    }
+    if (method === 'POST' && url.pathname === '/api/auth/request') {
+      const { phone } = await readBody(request)
+      if (typeof phone !== 'string' || !/^\+[1-9]\d{7,14}$/.test(phone)) return json(response, 400, { error: 'Use E.164 format, e.g. +13025551212' })
+      const sent = await client().requestPasswordless(phone)
+      return json(response, sent ? 200 : 502, { message: sent ? 'Text code sent. Enter it below.' : 'Sunrun did not accept the request.' })
+    }
+    if (method === 'POST' && url.pathname === '/api/auth/verify') {
+      const { code } = await readBody(request)
+      if (typeof code !== 'string' || !/^\d{4,10}$/.test(code)) return json(response, 400, { error: 'Enter the numeric text code.' })
+      await client().verifyCode(code)
+      await publish()
+      return json(response, 200, { message: 'Sunrun authorized. Initial update started.' })
+    }
+    return json(response, 404, { error: 'Not found' })
+  } catch (error) {
+    console.error(`HTTP request failed: ${error.message}`)
+    return json(response, 502, { error: 'Sunrun request failed. Check the code or try again.' })
+  }
+})
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`Sunrun Bridge listening on port ${PORT}; polling every ${POLL_MS / 3600000} hours`)
+  publish()
+  setInterval(publish, POLL_MS)
+})

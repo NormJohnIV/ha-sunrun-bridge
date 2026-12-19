@@ -88,7 +88,9 @@ function historyRows(raw) {
 
 const historicalMetadata = {
   statistic_id: 'sunrun:solar_energy_total',
-  source: 'sunrun_bridge',
+  // For external statistics, Home Assistant requires source to match the
+  // statistic-id prefix exactly ("sunrun" in sunrun:solar_energy_total).
+  source: 'sunrun',
   name: 'Sunrun solar energy total',
   has_sum: true,
   mean_type: 0,

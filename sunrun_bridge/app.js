@@ -2,10 +2,17 @@
 
 const http = require('http')
 const path = require('path')
+const fs = require('fs/promises')
 const SunRun = require('sunrun-node')
 
 const PORT = 8099
 const STATE_PATH = '/data/sunrun-state.json'
+const FORECAST_STATE_PATH = '/data/forecast-estimates.json'
+const FORECAST_ENTITY_IDS = [
+  'sensor.energy_production_today',
+  'sensor.energy_production_today_2',
+  'sensor.energy_production_today_3',
+]
 const POLL_MS = Math.max(1, Math.min(24, Number(process.env.POLL_INTERVAL_HOURS || 12))) * 60 * 60 * 1000
 const HA_API = 'http://supervisor/core/api'
 const HA_TOKEN = process.env.SUPERVISOR_TOKEN
@@ -13,6 +20,7 @@ const HA_TOKEN = process.env.SUPERVISOR_TOKEN
 let lastError = null
 let lastSuccess = null
 let lastBackfill = null
+let lastForecastSnapshot = null
 let inFlight = false
 
 function client() {
@@ -32,6 +40,89 @@ async function haState(entityId, state, attributes = {}) {
 async function publishSensor(entityId, value, attributes) {
   if (value === null || value === undefined || Number.isNaN(value)) return
   await haState(entityId, value, attributes)
+}
+
+function localDay(timestamp) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(new Date(timestamp))
+  const value = type => parts.find(part => part.type === type)?.value
+  return `${value('year')}-${value('month')}-${value('day')}`
+}
+
+function statisticStart(day) {
+  // Noon UTC remains in the named local day in both EST and EDT.
+  return `${day}T12:00:00.000Z`
+}
+
+async function getForecastHistory() {
+  const start = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000).toISOString()
+  const query = new URLSearchParams({
+    filter_entity_id: FORECAST_ENTITY_IDS.join(','),
+    end_time: new Date().toISOString(),
+    minimal_response: 'true',
+  })
+  const response = await fetch(`${HA_API}/history/period/${encodeURIComponent(start)}?${query}`, {
+    headers: { Authorization: `Bearer ${HA_TOKEN}` },
+  })
+  if (!response.ok) throw new Error(`Home Assistant forecast-history read failed: ${response.status}`)
+  return response.json()
+}
+
+async function readForecastState() {
+  try { return JSON.parse(await fs.readFile(FORECAST_STATE_PATH, 'utf8')) } catch { return { estimates: {} } }
+}
+
+const forecastMetadata = {
+  statistic_id: 'forecast_solar:estimated_energy_total',
+  source: 'forecast_solar',
+  name: 'Forecast.Solar estimated energy',
+  has_sum: true,
+  mean_type: 0,
+  unit_class: 'energy',
+  unit_of_measurement: 'kWh',
+}
+
+async function captureForecastSnapshots() {
+  const history = await getForecastHistory()
+  const today = localDay(new Date().toISOString())
+  const byDay = {}
+  for (const [index, states] of history.entries()) {
+    const entityId = FORECAST_ENTITY_IDS[index]
+    if (!entityId) continue
+    for (const row of states || []) {
+      const timestamp = row.last_updated || row.last_changed
+      const value = Number(row.state)
+      if (!timestamp || !Number.isFinite(value)) continue
+      const day = localDay(timestamp)
+      if (day >= today) continue // Do not commit an incomplete daily estimate.
+      byDay[day] ??= {}
+      const old = byDay[day][entityId]
+      if (!old || timestamp > old.timestamp) byDay[day][entityId] = { timestamp, value }
+    }
+  }
+  const state = await readForecastState()
+  for (const [day, entries] of Object.entries(byDay)) {
+    const values = FORECAST_ENTITY_IDS.map(entityId => entries[entityId]?.value)
+    if (values.every(Number.isFinite)) state.estimates[day] = values.reduce((sum, value) => sum + value, 0)
+  }
+  const days = Object.keys(state.estimates).sort()
+  if (!days.length) throw new Error('No completed Forecast.Solar daily estimates are available yet')
+  let sum = 0
+  const stats = days.map(day => {
+    sum += Number(state.estimates[day])
+    return { start: statisticStart(day), state: sum, sum }
+  })
+  for (let index = 0; index < stats.length; index += 365) {
+    await homeAssistantWebSocket({
+      type: 'recorder/import_statistics', metadata: forecastMetadata, stats: stats.slice(index, index + 365),
+    })
+  }
+  lastForecastSnapshot = { rows: stats.length, first: days[0], last: days.at(-1), completed_at: new Date().toISOString() }
+  state.last_snapshot = lastForecastSnapshot
+  await fs.writeFile(FORECAST_STATE_PATH, JSON.stringify(state), { mode: 0o600 })
+  console.log(`Imported ${stats.length} durable Forecast.Solar daily estimates`)
+  return lastForecastSnapshot
 }
 
 function homeAssistantWebSocket(message) {
@@ -214,7 +305,7 @@ const server = http.createServer(async (request, response) => {
     if (method === 'GET' && (url.pathname === '/' || url.pathname === '')) return page(response)
     if (method === 'GET' && url.pathname === '/api/status') {
       const sunrun = client()
-      return json(response, 200, { authorized: sunrun.isAuthorized(), last_success: lastSuccess, last_error: lastError, last_backfill: lastBackfill, poll_interval_hours: POLL_MS / 3600000 })
+      return json(response, 200, { authorized: sunrun.isAuthorized(), last_success: lastSuccess, last_error: lastError, last_backfill: lastBackfill, last_forecast_snapshot: lastForecastSnapshot, poll_interval_hours: POLL_MS / 3600000 })
     }
     if (method === 'GET' && url.pathname === '/api/history/preview') {
       const sunrun = client()
@@ -224,6 +315,9 @@ const server = http.createServer(async (request, response) => {
     }
     if (method === 'POST' && url.pathname === '/api/history/import') {
       return json(response, 200, await importHistory())
+    }
+    if (method === 'POST' && url.pathname === '/api/forecast/import') {
+      return json(response, 200, await captureForecastSnapshots())
     }
     if (method === 'POST' && url.pathname === '/api/auth/request') {
       const { phone } = await readBody(request)
@@ -249,4 +343,7 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(`Sunrun Bridge listening on port ${PORT}; polling every ${POLL_MS / 3600000} hours`)
   publish()
   setInterval(publish, POLL_MS)
+  // Persist one completed-day total after raw Forecast.Solar state history settles.
+  setTimeout(() => captureForecastSnapshots().catch(error => console.error(`Forecast snapshot failed: ${error.message}`)), 15000)
+  setInterval(() => captureForecastSnapshots().catch(error => console.error(`Forecast snapshot failed: ${error.message}`)), 60 * 60 * 1000)
 })

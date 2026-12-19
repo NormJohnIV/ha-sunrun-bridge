@@ -12,6 +12,7 @@ const HA_TOKEN = process.env.SUPERVISOR_TOKEN
 
 let lastError = null
 let lastSuccess = null
+let lastBackfill = null
 let inFlight = false
 
 function client() {
@@ -31,6 +32,85 @@ async function haState(entityId, state, attributes = {}) {
 async function publishSensor(entityId, value, attributes) {
   if (value === null || value === undefined || Number.isNaN(value)) return
   await haState(entityId, value, attributes)
+}
+
+function homeAssistantWebSocket(message) {
+  if (!HA_TOKEN) return Promise.reject(new Error('SUPERVISOR_TOKEN missing; Home Assistant API access is not enabled'))
+  return new Promise((resolve, reject) => {
+    const socket = new WebSocket('ws://supervisor/core/api/websocket')
+    const timeout = setTimeout(() => {
+      socket.close()
+      reject(new Error('Home Assistant WebSocket import timed out'))
+    }, 60000)
+    socket.addEventListener('error', () => {
+      clearTimeout(timeout)
+      reject(new Error('Home Assistant WebSocket connection failed'))
+    })
+    socket.addEventListener('message', event => {
+      let reply
+      try { reply = JSON.parse(event.data) } catch { return }
+      if (reply.type === 'auth_required') {
+        socket.send(JSON.stringify({ type: 'auth', access_token: HA_TOKEN }))
+        return
+      }
+      if (reply.type === 'auth_invalid') {
+        clearTimeout(timeout)
+        socket.close()
+        reject(new Error('Home Assistant rejected the add-on API token'))
+        return
+      }
+      if (reply.type === 'auth_ok') {
+        socket.send(JSON.stringify({ id: 1, ...message }))
+        return
+      }
+      if (reply.id === 1) {
+        clearTimeout(timeout)
+        socket.close()
+        if (reply.success) resolve(reply.result)
+        else reject(new Error(reply.error?.message || 'Home Assistant statistics import failed'))
+      }
+    })
+  })
+}
+
+function historyRows(raw) {
+  const rows = Object.values(raw || {})
+    .filter(row => row?.timestamp && Number.isFinite(Number(row.cumulativeKwh)))
+    .sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp))
+  if (!rows.length) throw new Error('Sunrun returned no historical production rows')
+  const firstCumulative = Number(rows[0].cumulativeKwh)
+  return rows.map(row => ({
+    start: new Date(row.timestamp).toISOString(),
+    state: Number(row.cumulativeKwh),
+    sum: Math.max(0, Number(row.cumulativeKwh) - firstCumulative),
+  }))
+}
+
+const historicalMetadata = {
+  statistic_id: 'sunrun:solar_energy_total',
+  source: 'sunrun_bridge',
+  name: 'Sunrun solar energy total',
+  has_sum: true,
+  mean_type: 0,
+  unit_class: 'energy',
+  unit_of_measurement: 'kWh',
+}
+
+async function importHistory() {
+  const sunrun = client()
+  if (!sunrun.isAuthorized()) throw new Error('Sunrun authorization is required before importing history')
+  const stats = historyRows(await sunrun.getCumulativeProduction())
+  const chunkSize = 365
+  for (let index = 0; index < stats.length; index += chunkSize) {
+    await homeAssistantWebSocket({
+      type: 'recorder/import_statistics',
+      metadata: historicalMetadata,
+      stats: stats.slice(index, index + chunkSize),
+    })
+  }
+  lastBackfill = { rows: stats.length, first: stats[0].start, last: stats.at(-1).start, completed_at: new Date().toISOString() }
+  console.log(`Imported ${stats.length} daily Sunrun production statistics`)
+  return lastBackfill
 }
 
 const energyTotal = (name, label) => ({
@@ -113,7 +193,7 @@ function json(response, status, body) {
 
 function page(response) {
   response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
-  response.end(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sunrun Bridge</title><style>body{font-family:system-ui,sans-serif;max-width:42rem;margin:2rem auto;padding:0 1rem;line-height:1.45}label,input,button{display:block;width:100%;box-sizing:border-box;margin:.55rem 0}input,button{padding:.65rem;font-size:1rem}button{cursor:pointer}.note{color:#555}.status{white-space:pre-wrap;padding:.75rem;background:#f4f4f4;border-radius:.4rem}</style></head><body><h1>Sunrun Bridge</h1><p class="note">This unofficial bridge imports delayed Sunrun cloud data. It does not provide live inverter power.</p><div id="status" class="status">Loading…</div><h2>One-time sign-in</h2><form id="request"><label>Sunrun phone number<input name="phone" type="tel" autocomplete="tel" placeholder="+13025551212" required></label><button>Send text code</button></form><form id="verify"><label>Text code<input name="code" inputmode="numeric" autocomplete="one-time-code" required></label><button>Verify and connect</button></form><script>const status=document.querySelector('#status');async function refresh(){const r=await fetch('api/status');status.textContent=JSON.stringify(await r.json(),null,2)}async function submit(e,url){e.preventDefault();const data=Object.fromEntries(new FormData(e.target));const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});const out=await r.json();if(!r.ok)alert(out.error||'Request failed');else alert(out.message);await refresh()}document.querySelector('#request').onsubmit=e=>submit(e,'api/auth/request');document.querySelector('#verify').onsubmit=e=>submit(e,'api/auth/verify');refresh()</script></body></html>`)
+  response.end(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sunrun Bridge</title><style>body{font-family:system-ui,sans-serif;max-width:42rem;margin:2rem auto;padding:0 1rem;line-height:1.45}label,input,button{display:block;width:100%;box-sizing:border-box;margin:.55rem 0}input,button{padding:.65rem;font-size:1rem}button{cursor:pointer}.note{color:#555}.status{white-space:pre-wrap;padding:.75rem;background:#f4f4f4;border-radius:.4rem}</style></head><body><h1>Sunrun Bridge</h1><p class="note">This unofficial bridge imports delayed Sunrun cloud data. It does not provide live inverter power.</p><div id="status" class="status">Loading…</div><h2>One-time sign-in</h2><form id="request"><label>Sunrun phone number<input name="phone" type="tel" autocomplete="tel" placeholder="+13025551212" required></label><button>Send text code</button></form><form id="verify"><label>Text code<input name="code" inputmode="numeric" autocomplete="one-time-code" required></label><button>Verify and connect</button></form><h2>Historical production</h2><p class="note">Imports daily Sunrun history as a separate long-term statistic for the Energy dashboard.</p><button id="backfill">Import full Sunrun history</button><script>const status=document.querySelector('#status');async function refresh(){const r=await fetch('api/status');status.textContent=JSON.stringify(await r.json(),null,2)}async function submit(e,url){e.preventDefault();const data=Object.fromEntries(new FormData(e.target));const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});const out=await r.json();if(!r.ok)alert(out.error||'Request failed');else alert(out.message);await refresh()}document.querySelector('#request').onsubmit=e=>submit(e,'api/auth/request');document.querySelector('#verify').onsubmit=e=>submit(e,'api/auth/verify');document.querySelector('#backfill').onclick=async()=>{if(!confirm('Import all available daily Sunrun history into Home Assistant?'))return;const r=await fetch('api/history/import',{method:'POST'});const out=await r.json();if(!r.ok)alert(out.error||'Import failed');else alert('Imported '+out.rows+' daily records.');await refresh()};refresh()</script></body></html>`)
 }
 
 function readBody(request) {
@@ -132,7 +212,16 @@ const server = http.createServer(async (request, response) => {
     if (method === 'GET' && (url.pathname === '/' || url.pathname === '')) return page(response)
     if (method === 'GET' && url.pathname === '/api/status') {
       const sunrun = client()
-      return json(response, 200, { authorized: sunrun.isAuthorized(), last_success: lastSuccess, last_error: lastError, poll_interval_hours: POLL_MS / 3600000 })
+      return json(response, 200, { authorized: sunrun.isAuthorized(), last_success: lastSuccess, last_error: lastError, last_backfill: lastBackfill, poll_interval_hours: POLL_MS / 3600000 })
+    }
+    if (method === 'GET' && url.pathname === '/api/history/preview') {
+      const sunrun = client()
+      if (!sunrun.isAuthorized()) return json(response, 401, { error: 'Sunrun authorization is required' })
+      const stats = historyRows(await sunrun.getCumulativeProduction())
+      return json(response, 200, { rows: stats.length, first: stats[0], last: stats.at(-1) })
+    }
+    if (method === 'POST' && url.pathname === '/api/history/import') {
+      return json(response, 200, await importHistory())
     }
     if (method === 'POST' && url.pathname === '/api/auth/request') {
       const { phone } = await readBody(request)

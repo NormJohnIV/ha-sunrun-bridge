@@ -1,6 +1,6 @@
 name: Sunrun Bridge
 slug: sunrun_bridge
-version: "0.1.0"
+version: "0.2.0"
 description: Pull delayed Sunrun production data into Home Assistant via the private MySunrun API.
 url: https://github.com/NormJohnIV/ha-sunrun-bridge
 arch:
